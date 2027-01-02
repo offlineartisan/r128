@@ -368,6 +368,39 @@ static void test_div()
 
    r128Div(&c, &R128_one, &R128_smallest);
    R128_TEST_EQ(c, R128_max);
+
+   // d0 == 0 fast path (integer and half-integer divisors)
+   R128_SET2(&a, R128_LIT_U64(0x9abcdef012345678), R128_LIT_U64(0x12345678));
+   R128_SET2(&b, 0, 7);
+   r128Div(&c, &a, &b);
+   R128_TEST_EQ2(c, R128_LIT_U64(0xccf668fdb97530ec), R128_LIT_U64(0x299c335));
+
+   R128_SET2(&b, R128_LIT_U64(0x8000000000000000), 0);
+   r128Div(&c, &a, &b);
+   R128_TEST_EQ2(c, R128_LIT_U64(0x3579bde02468acf0), R128_LIT_U64(0x2468acf1));
+
+   // refine1 overflow-exit path
+   R128_SET2(&a, R128_LIT_U64(0x123456789abcdef1), R128_LIT_U64(0x7fffffffffffffff));
+   R128_SET2(&b, R128_LIT_U64(0xfffffffffffffffd), 1);
+   r128Div(&c, &a, &b);
+   R128_TEST_EQ2(c, R128_LIT_U64(0xe91a2b3c4d5e6f78), R128_LIT_U64(0x3fffffffffffffff));
+
+   // refine0 double-decrement path and single-decrement t1 -= d0 boundary
+   R128_SET2(&a, R128_LIT_U64(0x97baa309bd038837), R128_LIT_U64(0x586daf4b));
+   R128_SET2(&b, R128_LIT_U64(0xffffffffffffd828), R128_LIT_U64(0x586daf4b));
+   r128Div(&c, &a, &b);
+   R128_TEST_EQ2(c, R128_LIT_U64(0xfffffffed222d41a), 0);
+
+   R128_SET2(&a, R128_LIT_U64(0x8000000000000000), R128_LIT_U64(0x2000000000000000));
+   R128_SET2(&b, R128_LIT_U64(0x7fffffffffffffff), R128_LIT_U64(0x4000000000000000));
+   r128Div(&c, &a, &b);
+   R128_TEST_EQ2(c, R128_LIT_U64(0x8000000000000001), 0);
+
+   // borrow propagation in t0 - t1 remainder reuse
+   R128_SET2(&a, 1, R128_LIT_U64(0x12345678));
+   R128_SET2(&b, R128_LIT_U64(0x7777777777777777), 3);
+   r128Div(&c, &a, &b);
+   R128_TEST_EQ2(c, R128_LIT_U64(0x13b13b13b1f00b4f), R128_LIT_U64(0x5405405));
 }
 
 static void test_mod()
@@ -470,6 +503,55 @@ static void test_sqrt()
    r128FromInt(&a, 267794469);
    r128Sqrt(&b, &a);
    R128_TEST_STREQ(b, "16364.42693772073400801913");
+
+   // boundary cases: zero, negative, smallest, max, y64 clamp, and r^2 > x*2^64 decrement
+   r128Sqrt(&b, &R128_zero);
+   R128_TEST_EQ(b, R128_zero);
+
+   r128FromInt(&a, -1);
+   r128Sqrt(&b, &a);
+   R128_TEST_EQ(b, R128_min);
+
+   r128Sqrt(&b, &R128_smallest);
+   R128_TEST_EQ2(b, R128_LIT_U64(0x100000000), 0);
+
+   r128Sqrt(&b, &R128_max);
+   R128_TEST_EQ2(b, R128_LIT_U64(0xf9de6484597d89b3), R128_LIT_U64(0xb504f333));
+
+   R128_SET2(&a, R128_LIT_U64(0xffffffffffffffff), R128_LIT_U64(0x3fffffffffffffff));
+   r128Sqrt(&b, &a);
+   R128_TEST_EQ2(b, R128_LIT_U64(0xffffffffffffffff), R128_LIT_U64(0x7fffffff));
+
+   R128_SET2(&a, R128_LIT_U64(0xde05ff4264df6eda), R128_LIT_U64(0x40001eef15f13dff));
+   r128Sqrt(&b, &a);
+   R128_TEST_EQ2(b, R128_LIT_U64(0x123456789abcdef0), R128_LIT_U64(0x80001eef));
+
+   // verify exact floor(sqrt(x * 2^64)) across all 48 normalized seed bins
+   {
+      int k;
+      for (k = 16; k < 64; ++k) {
+         R128 lo2, mid, r1;
+         R128_U64 w0, w1, w2, carry;
+         R128_SET2(&a, R128_LIT_U64(0x5555555555555555), ((R128_U64)k << 56) | R128_LIT_U64(0x00123456789abcde));
+         r128Sqrt(&b, &a);
+         r128__umul128(&lo2, b.lo, b.lo);
+         r128__umul128(&mid, b.hi, b.lo);
+         w0 = lo2.lo;
+         w1 = lo2.hi + (mid.lo << 1);
+         carry = (R128_U64)(w1 < lo2.hi);
+         w2 = b.hi * b.hi + (mid.hi << 1) + (mid.lo >> 63) + carry;
+         R128_TEST_INTINTEQ(w2 < a.hi || (w2 == a.hi && (w1 < a.lo || (w1 == a.lo && w0 == 0))), 1);
+         r1.lo = b.lo + 1;
+         r1.hi = b.hi + (R128_U64)(r1.lo == 0);
+         r128__umul128(&lo2, r1.lo, r1.lo);
+         r128__umul128(&mid, r1.hi, r1.lo);
+         w0 = lo2.lo;
+         w1 = lo2.hi + (mid.lo << 1);
+         carry = (R128_U64)(w1 < lo2.hi);
+         w2 = r1.hi * r1.hi + (mid.hi << 1) + (mid.lo >> 63) + carry;
+         R128_TEST_INTINTEQ(w2 > a.hi || (w2 == a.hi && (w1 > a.lo || (w1 == a.lo && w0 != 0))), 1);
+      }
+   }
 }
 
 static void test_floor()

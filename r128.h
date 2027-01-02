@@ -1015,7 +1015,6 @@ static int r128__norm(R128 *n, R128 *d, R128_U64 *n2)
 
 static void r128__udiv(R128 *quotient, const R128 *dividend, const R128 *divisor)
 {
-   R128 tmp;
    R128_U64 d0, d1;
    R128_U64 n1, n2, n3;
    R128 q;
@@ -1041,10 +1040,30 @@ static void r128__udiv(R128 *quotient, const R128 *dividend, const R128 *divisor
       n1 = n.lo;
    }
 
+   // fast path when the normalized divisor fits in 64 bits (all integers and doubles)
+   if (d0 == 0) {
+      R128_U64 rem;
+      R128_ASSERT(n3 <= d1);
+      if (n3 < d1) {
+         q.hi = r128__udiv128(n2, n3, d1, &rem);
+      } else {
+         q.hi = R128_LIT_U64(0xffffffffffffffff);
+         rem = n2 + d1;
+      }
+      if (rem < d1) {
+         q.lo = r128__udiv128(n1, rem, d1, &rem);
+      } else {
+         q.lo = R128_LIT_U64(0xffffffffffffffff);
+      }
+      R128_SET2(quotient, q.lo, q.hi);
+      return;
+   }
+
    // first digit
    R128_ASSERT(n3 <= d1);
    {
       R128 t0, t1;
+      R128_U64 remLo, borrow;
       t0.lo = n1;
       if (n3 < d1) {
          q.hi = r128__udiv128(n2, n3, d1, &t0.hi);
@@ -1053,31 +1072,25 @@ static void r128__udiv(R128 *quotient, const R128 *dividend, const R128 *divisor
          t0.hi = n2 + d1;
       }
 
-refine1:
       r128__umul128(&t1, q.hi, d0);
-      if (r128__ucmp(&t1, &t0) > 0) {
+      while (r128__ucmp(&t1, &t0) > 0) {
+         R128_U64 prevHi = t0.hi;
+         R128_U64 newLo = t1.lo - d0;
          --q.hi;
-         if (t0.hi < ~d1 + 1) {
-            t0.hi += d1;
-            goto refine1;
+         t1.hi -= (R128_U64)(newLo > t1.lo);
+         t1.lo = newLo;
+         t0.hi = prevHi + d1;
+         if (prevHi >= ~d1 + 1) {
+            break;
          }
       }
+
+      // t0 - t1 already equals (n2:n1 - q.hi * (d1:d0)) mod 2^128
+      remLo = t0.lo - t1.lo;
+      borrow = (R128_U64)(remLo > t0.lo);
+      n1 = remLo;
+      n2 = t0.hi - t1.hi - borrow;
    }
-
-   {
-      R128 t0, t1, t2;
-      t0.hi = n2;
-      t0.lo = n1;
-
-      r128__umul128(&t1, q.hi, d0);
-      r128__umul128(&t2, q.hi, d1);
-
-      t2.hi = t2.lo; t2.lo = 0;  //r128Shl(&t2, &t2, 64);
-      r128Add(&tmp, &t1, &t2);
-      r128Sub(&tmp, &t0, &tmp);
-   }
-   n2 = tmp.hi;
-   n1 = tmp.lo;
 
    // second digit
    R128_ASSERT(n2 <= d1);
@@ -1091,13 +1104,16 @@ refine1:
          t0.hi = n1 + d1;
       }
 
-   refine0:
       r128__umul128(&t1, q.lo, d0);
-      if (r128__ucmp(&t1, &t0) > 0) {
+      while (r128__ucmp(&t1, &t0) > 0) {
          --q.lo;
          if (t0.hi < ~d1 + 1) {
+            R128_U64 newLo = t1.lo - d0;
             t0.hi += d1;
-            goto refine0;
+            t1.hi -= (R128_U64)(newLo > t1.lo);
+            t1.lo = newLo;
+         } else {
+            break;
          }
       }
    }
@@ -2018,10 +2034,26 @@ void r128Rsqrt(R128 *dst, const R128 *v)
    r128Copy(dst, &est);
 }
 
+// 16-bit initial sqrt seed table for normalized xhi in [2^62, 2^64):
+// entry[i] = round(sqrt((i + 16.5) / 64) * 65536) = round(sqrt(i + 16.5) * 8192), i in [0..47].
+// Max relative seed error is < 1.6%, so one 32-bit Heron step yields a 16-bit seed in [32768, 65535].
+static const unsigned short r128__sqrtSeed[48] = {
+   33276, 34270, 35235, 36175, 37091, 37985, 38858, 39712,
+   40548, 41368, 42171, 42959, 43733, 44494, 45242, 45977,
+   46702, 47415, 48117, 48809, 49492, 50166, 50830, 51486,
+   52134, 52773, 53405, 54030, 54647, 55258, 55862, 56459,
+   57051, 57636, 58215, 58789, 59357, 59919, 60477, 61029,
+   61576, 62119, 62657, 63190, 63719, 64243, 64763, 65279
+};
+
 void r128Sqrt(R128 *dst, const R128 *v)
 {
-   R128 x, est;
-   int i;
+   R128 x, r;
+   R128_U64 xhi, xlo, s32, y64, rem, q1, q0, yhi, ylo;
+   int lz, shiftPairs, sh;
+
+   R128_ASSERT(dst != NULL);
+   R128_ASSERT(v != NULL);
 
    if ((R128_S64)v->hi < 0) {
       r128Copy(dst, &R128_min);
@@ -2030,34 +2062,91 @@ void r128Sqrt(R128 *dst, const R128 *v)
 
    R128_SET2(&x, v->lo, v->hi);
 
-   // get initial estimate
+   // normalize x left by an even shift 2*shiftPairs so xhi is in [2^62, 2^64)
    if (x.hi) {
-      int shift = (63 - r128__clz64(x.hi)) >> 1;
-      r128Shr(&est, &x, shift);
+      lz = r128__clz64(x.hi);
    } else if (x.lo) {
-      int shift = (1 + r128__clz64(x.lo)) >> 1;
-      r128Shl(&est, &x, shift);
+      lz = 64 + r128__clz64(x.lo);
    } else {
       R128_SET2(dst, 0, 0);
       return;
    }
 
-   // Newton-Raphson iterate
-   for (i = 0; i < 7; ++i) {
-      R128 newEst;
-
-      // newEst = (est + x / est) / 2
-      r128__udiv(&newEst, &x, &est);
-      r128Add(&newEst, &newEst, &est);
-      r128Shr(&newEst, &newEst, 1);
-
-      if (newEst.lo == est.lo && newEst.hi == est.hi) {
-         break;
-      }
-      R128_SET2(&est, newEst.lo, newEst.hi);
+   shiftPairs = lz >> 1;
+   sh = shiftPairs << 1;
+   if (sh >= 64) {
+      xhi = x.lo << (sh - 64);
+      xlo = 0;
+   } else if (sh) {
+      xhi = (x.hi << sh) | (x.lo >> (64 - sh));
+      xlo = x.lo << sh;
+   } else {
+      xhi = x.hi;
+      xlo = x.lo;
    }
 
-   r128Copy(dst, &est);
+   // refine 16-bit seed to 32-bit exact sqrt(xhi) in [2^31, 2^32)
+   {
+      R128_U32 h32 = (R128_U32)(xhi >> 32);
+      R128_U32 s16 = r128__sqrtSeed[(xhi >> 58) - 16];
+      s16 = (s16 + h32 / s16) >> 1;
+      s32 = (R128_U64)s16 << 16;
+      s32 = (s32 + xhi / s32) >> 1;
+   }
+
+   // 32 -> 64 bits: one 128/64 Heron step on (xhi:xlo) >> 1 divided by (s32 << 32)
+   {
+      R128_U64 q = r128__udiv128((xlo >> 1) | (xhi << 63), xhi >> 1, s32 << 32, &rem);
+      y64 = (s32 << 31) + q;
+      if (y64 < q) {
+         y64 = R128_LIT_U64(0xffffffffffffffff);
+      }
+   }
+
+   // 64 -> 96 bits: one 192/64 Heron step on (x * 2^31) divided by y64.
+   // Because y64 * 2^32 is even, (y64 << 31) + floor(x * 2^31 / y64) >= floor(sqrt(x * 2^64))
+   // unconditionally, and is within +1 of the exact floor.
+   {
+      R128_U64 t2 = xhi >> 33;
+      R128_U64 t1 = (xhi << 31) | (xlo >> 33);
+      R128_U64 t0 = xlo << 31;
+      R128_U64 y64lo = y64 << 31;
+      q1 = r128__udiv128(t1, t2, y64, &rem);
+      q0 = r128__udiv128(t0, rem, y64, &rem);
+      ylo = y64lo + q0;
+      yhi = (y64 >> 33) + q1 + (R128_U64)(ylo < q0);
+   }
+
+   // un-normalize 96-bit root by shiftPairs
+   if (shiftPairs >= 64) {
+      r.lo = yhi >> (shiftPairs - 64);
+      r.hi = 0;
+   } else if (shiftPairs) {
+      r.lo = (ylo >> shiftPairs) | (yhi << (64 - shiftPairs));
+      r.hi = yhi >> shiftPairs;
+   } else {
+      r.lo = ylo;
+      r.hi = yhi;
+   }
+
+   // single exactness check: decrement once if r^2 > x * 2^64
+   {
+      R128 lo2, mid;
+      R128_U64 w0, w1, w2, carry;
+      r128__umul128(&lo2, r.lo, r.lo);
+      r128__umul128(&mid, r.hi, r.lo);
+      w0 = lo2.lo;
+      w1 = lo2.hi + (mid.lo << 1);
+      carry = (R128_U64)(w1 < lo2.hi);
+      w2 = r.hi * r.hi + (mid.hi << 1) + (mid.lo >> 63) + carry;
+
+      if (w2 > x.hi || (w2 == x.hi && (w1 > x.lo || (w1 == x.lo && w0 != 0)))) {
+         r.hi -= (R128_U64)(r.lo == 0);
+         --r.lo;
+      }
+   }
+
+   r128Copy(dst, &r);
 }
 
 int r128Cmp(const R128 *a, const R128 *b)
